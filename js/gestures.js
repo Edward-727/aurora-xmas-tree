@@ -25,12 +25,24 @@ const WASM_BASES = [
     'https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/wasm',
     'https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/wasm',
 ];
-const MODEL_SOURCES = [
-    './vendor/mediapipe/hand_landmarker.task',
-    'https://cdn.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/hand_landmarker.task',
-    'https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/hand_landmarker.task',
-    'https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/hand_landmarker.task',
-];
+// 模型按设备分档：
+//  手机：INT8 权重量化版 hand_landmarker_int8.task（4.3MB，gzip 后约 2.9MB；原版 7.8MB / 5.9MB），配 CPU 推理
+//        —— 实测关键点平均误差 1.8%~3%，OPEN/FIST/PINCH 判定与原模型一致
+//  桌面：原版 hand_landmarker.task，配 GPU 推理，效果完全不变
+const MODEL_MOBILE_FILE = 'hand_landmarker_int8.task';
+const MODEL_FULL_FILE = 'hand_landmarker.task';
+const MODEL_BYTES_MOBILE = 4317754;
+const MODEL_BYTES_FULL = 7819105;
+const IS_MOBILE = window.matchMedia?.('(pointer: coarse)').matches
+    || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
+function modelSources(file) {
+    return [
+        `./vendor/mediapipe/${file}`,
+        `https://cdn.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/${file}`,
+        `https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/${file}`,
+        `https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/${file}`,
+    ];
+}
 // MediaPipe 的 JS 模块也按需动态加载：本地加载失败不会拖垮整个页面，还能回退 CDN
 const MP_SOURCES = [
     '@mediapipe/tasks-vision',
@@ -215,41 +227,101 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         ]).finally(() => clearTimeout(timer));
     }
 
-    function fmtProgress(p, received, total) {
-        if (total) return `${Math.round(p * 100)}%`;
-        return `${(received / 1048576).toFixed(1)}MB`;
+    // 已知解压后体积（用于并行下载时的综合进度百分比）
+    const WASM_BYTES = 8689767;
+    let progressCb = null;          // 当前进度回调（预加载时不显示，点击开启后接上）
+    function report(text) {
+        try { progressCb?.(text); } catch (e) { /* ignore */ }
     }
 
-    async function fetchBinary(url, onProgress) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT);
+    function sourceName(url) {
+        if (url.startsWith('./')) return 'local';
+        if (url.includes('cdn.jsdelivr')) return 'jsdelivr';
+        if (url.includes('fastly.jsdelivr')) return 'jsdelivr-fastly';
+        if (url.includes('raw.githubusercontent')) return 'github-raw';
+        return 'cdn';
+    }
+
+    /**
+     * 多源竞速下载：同时向多个源发起请求，谁先返回有效响应就用谁，其余立即取消。
+     * 手机访问 GitHub Pages 慢时会自动切到更快的 jsDelivr，无需人工干预。
+     * 胜出后只要持续有数据就不会超时（每收到一块就续期），真正卡住 60 秒才中止。
+     */
+    async function fetchRace(urls, onProgress) {
+        const ctrls = urls.map(() => new AbortController());
+        let winner = -1;
+        let res = null;
+        await new Promise((resolve, reject) => {
+            let failed = 0;
+            urls.forEach((url, i) => {
+                const timer = setTimeout(() => ctrls[i].abort(), FETCH_TIMEOUT);
+                fetch(url, { signal: ctrls[i].signal, mode: 'cors', credentials: 'omit' })
+                    .then((r) => {
+                        clearTimeout(timer);
+                        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                        if (winner >= 0) { try { ctrls[i].abort(); } catch (e) { /* ignore */ } return; }
+                        winner = i;
+                        res = r;
+                        resolve();
+                    })
+                    .catch((err) => {
+                        clearTimeout(timer);
+                        if (++failed === urls.length && winner < 0) reject(err);
+                    });
+            });
+        });
+        ctrls.forEach((c, i) => { if (i !== winner) { try { c.abort(); } catch (e) { /* ignore */ } } });
+        let readTimer = 0;
+        const arm = () => {
+            clearTimeout(readTimer);
+            readTimer = setTimeout(() => { try { ctrls[winner].abort(); } catch (e) { /* ignore */ } }, FETCH_TIMEOUT);
+        };
+        arm();
         try {
-            const res = await fetch(url, { signal: ctrl.signal, mode: 'cors', credentials: 'omit' });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            // gzip 传输时 content-length 是压缩后长度，而流读出来是解压后的，进度改显示已下载 MB
-            const total = res.headers.get('content-encoding') ? 0 : (Number(res.headers.get('content-length')) || 0);
-            if (!res.body || !res.body.getReader) {
+            const reader = res.body?.getReader?.();
+            if (!reader) {
                 const buf = await res.arrayBuffer();
-                onProgress?.(1, buf.byteLength, buf.byteLength);
-                return buf;
+                onProgress?.(buf.byteLength);
+                return { buf, url: urls[winner] };
             }
-            const reader = res.body.getReader();
             const chunks = [];
             let received = 0;
             for (;;) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                arm();
                 chunks.push(value);
                 received += value.length;
-                onProgress?.(total ? Math.min(1, received / total) : 0, received, total);
+                onProgress?.(received);
             }
             const out = new Uint8Array(received);
             let off = 0;
             for (const c of chunks) { out.set(c, off); off += c.length; }
-            return out.buffer;
+            return { buf: out.buffer, url: urls[winner] };
         } finally {
-            clearTimeout(timer);
+            clearTimeout(readTimer);
         }
+    }
+
+    /** 前两个源竞速（本地 + jsDelivr），都失败再顺序尝试备用源（fastly / GitHub Raw） */
+    async function fetchBest(urls, onProgress) {
+        try {
+            return await fetchRace(urls.slice(0, 2), onProgress);
+        } catch (err) {
+            console.warn('[gesture] 竞速源均失败，尝试备用源', err);
+        }
+        let lastErr = null;
+        for (const url of urls.slice(2)) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    return await fetchRace([url], onProgress);
+                } catch (err) {
+                    lastErr = err;
+                    console.warn(`[gesture] 备用源下载失败（${url}）第 ${attempt + 1} 次`, err);
+                }
+            }
+        }
+        throw lastErr || new Error('网络错误');
     }
 
     async function cacheGet(key) {
@@ -272,28 +344,24 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
     /** 下载手部模型（约 7.8MB）→ Blob URL，供 MediaPipe 读取；成功后写入 Cache Storage */
     async function loadModel(onProgress) {
         if (modelBlobUrl) return modelBlobUrl;
-        const key = `${location.origin}/__aurora_cache/hand_landmarker.task`;
+        const file = IS_MOBILE ? MODEL_MOBILE_FILE : MODEL_FULL_FILE;
+        const size = IS_MOBILE ? MODEL_BYTES_MOBILE : MODEL_BYTES_FULL;
+        const key = `${location.origin}/__aurora_cache/${file}`;
+        debugInfo.model = file;
         let buf = await cacheGet(key);
         if (buf) {
-            debugInfo.source = 'cache';
-            onProgress?.('手势模型已缓存', 1);
+            debugInfo.source = debugInfo.source || 'cache';
+            onProgress?.(size);
         } else {
-            let lastErr = null;
-            for (const src of MODEL_SOURCES) {
-                for (let attempt = 0; attempt < 2; attempt++) {
-                    try {
-                        buf = await fetchBinary(src, (p, r, t) => onProgress?.(`手势模型 ${fmtProgress(p, r, t)}`, p));
-                        debugInfo.source = src.startsWith('./') ? 'local' : src.includes('jsdelivr') ? 'jsdelivr' : 'github-raw';
-                        cachePut(key, buf, 'application/octet-stream');
-                        break;
-                    } catch (err) {
-                        lastErr = err;
-                        console.warn(`[gesture] 模型下载失败（${src}）第 ${attempt + 1} 次`, err);
-                    }
-                }
-                if (buf) break;
+            let r;
+            try {
+                r = await fetchBest(modelSources(file), (n) => onProgress?.(n));
+            } catch (err) {
+                throw new Error(`模型下载失败：${err?.message || '网络错误'}`);
             }
-            if (!buf) throw new Error(`模型下载失败：${lastErr?.message || '网络错误'}`);
+            buf = r.buf;
+            debugInfo.source = sourceName(r.url);
+            cachePut(key, buf, 'application/octet-stream');
         }
         modelBlobUrl = URL.createObjectURL(new Blob([buf], { type: 'application/octet-stream' }));
         return modelBlobUrl;
@@ -301,7 +369,7 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
 
     /**
      * 下载 wasm loader + wasm 二进制 → 自定义 fileset（Blob URL）。
-     * 自己下载才能显示进度、超时重试、换源、缓存；失败时还会回退到 MediaPipe 默认的路径加载。
+     * 两个文件都走竞速下载（本地 / jsDelivr），失败自动换备用源，并写入 Cache Storage。
      */
     async function loadWasm(onProgress) {
         if (wasmFileset) return wasmFileset;
@@ -316,23 +384,27 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         const keyWasm = `${location.origin}/__aurora_cache/${base}.wasm`;
         let jsBuf = await cacheGet(keyJs);
         let wasmBuf = await cacheGet(keyWasm);
-        if (jsBuf && wasmBuf) {
-            onProgress?.('识别引擎已缓存', 1);
-        } else {
-            let lastErr = null;
-            for (const dir of WASM_BASES) {
-                try {
-                    if (!jsBuf) jsBuf = await fetchBinary(`${dir}/${base}.js`, (p, r, t) => onProgress?.(`识别引擎 ${fmtProgress(p, r, t)}`, p));
-                    if (!wasmBuf) wasmBuf = await fetchBinary(`${dir}/${base}.wasm`, (p, r, t) => onProgress?.(`识别引擎 ${fmtProgress(p, r, t)}`, p));
-                    cachePut(keyJs, jsBuf, 'text/javascript');
-                    cachePut(keyWasm, wasmBuf, 'application/wasm');
-                    break;
-                } catch (err) {
-                    lastErr = err;
-                    console.warn(`[gesture] wasm 下载失败（${dir}），换源重试`, err);
-                }
+        if (!jsBuf) {
+            let r;
+            try {
+                r = await fetchBest(WASM_BASES.map((d) => `${d}/${base}.js`));
+            } catch (err) {
+                throw new Error(`识别引擎下载失败：${err?.message || '网络错误'}`);
             }
-            if (!jsBuf || !wasmBuf) throw new Error(`识别引擎下载失败：${lastErr?.message || '网络错误'}`);
+            jsBuf = r.buf;
+            cachePut(keyJs, jsBuf, 'text/javascript');
+        }
+        if (!wasmBuf) {
+            let r;
+            try {
+                r = await fetchBest(WASM_BASES.map((d) => `${d}/${base}.wasm`), (n) => onProgress?.(n));
+            } catch (err) {
+                throw new Error(`识别引擎下载失败：${err?.message || '网络错误'}`);
+            }
+            wasmBuf = r.buf;
+            cachePut(keyWasm, wasmBuf, 'application/wasm');
+        } else {
+            onProgress?.(WASM_BYTES);
         }
         wasmFileset = {
             wasmLoaderPath: URL.createObjectURL(new Blob([jsBuf], { type: 'text/javascript' })),
@@ -343,27 +415,36 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
 
     /**
      * 加载并初始化识别引擎。
-     * 手机端 CPU 优先（更稳，避免 iOS Safari / 低端机 GPU delegate 卡死或崩），桌面端 GPU 优先；
-     * 每次创建都带超时，失败自动尝试另一种后端。
+     *  - wasm 与模型并行下载（合并成一个百分比进度），不再串行等待
+     *  - 手机端 CPU 优先（更稳，避免 iOS Safari / 低端机 GPU delegate 卡死或崩），桌面端 GPU 优先
+     *  - 每次创建都带超时，失败自动尝试另一种后端
      */
     function ensureModel(onProgress) {
         if (handLandmarker) return Promise.resolve();
+        if (onProgress) progressCb = onProgress;
         if (modelLoadPromise) return modelLoadPromise;
         modelLoadPromise = (async () => {
             debugInfo.stage = 'module';
             debugInfo.error = null;
             const { HandLandmarker } = await loadMediaPipe();
-            debugInfo.stage = 'wasm';
-            const fileset = await loadWasm(onProgress);
-            debugInfo.stage = 'model';
-            const modelUrl = await loadModel(onProgress);
-            const isMobile = window.matchMedia?.('(pointer: coarse)').matches
-                || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
-            const delegates = isMobile ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+            debugInfo.stage = 'download';
+            const progress = { wasm: 0, model: 0 };
+            const modelBytes = IS_MOBILE ? MODEL_BYTES_MOBILE : MODEL_BYTES_FULL;
+            const total = WASM_BYTES + modelBytes;
+            const onPart = () => {
+                const pct = Math.min(99, Math.round(((progress.wasm + progress.model) / total) * 100));
+                report(`加载中 ${pct}%`);
+            };
+            const [fileset, modelUrl] = await Promise.all([
+                loadWasm((n) => { progress.wasm = Math.min(WASM_BYTES, n); onPart(); }),
+                loadModel((n) => { progress.model = Math.min(modelBytes, n); onPart(); }),
+            ]);
+            // 手机量化模型走 CPU（GPU 后端不支持该量化模型）；桌面原模型 GPU 优先、失败退 CPU
+            const delegates = IS_MOBILE ? ['CPU'] : ['GPU', 'CPU'];
             let lastErr = null;
             for (const delegate of delegates) {
                 debugInfo.stage = `init-${delegate}`;
-                onProgress?.(`初始化引擎 ${delegate}…`, 1);
+                report(`初始化引擎 ${delegate}…`);
                 try {
                     await withTimeout(
                         HandLandmarker.createFromOptions(fileset, {
@@ -390,6 +471,12 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             throw err;
         });
         return modelLoadPromise;
+    }
+
+    /** 页面就绪后后台预加载模型（不请求摄像头）：点「轻触点亮」时往往已下载好或接近就绪 */
+    function preload() {
+        if (handLandmarker || modelLoadPromise) return;
+        ensureModel().catch((err) => console.warn('[gesture] 预加载失败，点击开启时会重试', err));
     }
 
     function releaseStream() {
@@ -744,6 +831,7 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
     return {
         start,
         stop,
+        preload,
         isRunning: () => running,
         debug: () => ({ ...debugInfo, delegateUsed, running }),
     };

@@ -406,6 +406,9 @@ async function boot() {
 
     requestAnimationFrame(frame);
 
+    // 页面就绪后后台预加载手势模型（不请求摄像头）：用户看幕布/点「轻触点亮」时模型已在下载或就绪
+    setTimeout(() => { gestures.preload?.(); }, 250);
+
     if (autoStart) {
         // 演示 / 自动化：跳过幕布，直接开演
         STATE.started = true;
