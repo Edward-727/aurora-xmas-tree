@@ -6,11 +6,11 @@ import { CONFIG, STATE } from './config.js';
  * 模型与 wasm 全部在本地 vendor/mediapipe/ 下，不访问外网，离线可用。
  *
  * 三种手势靠几何特征区分，互不重叠（阈值见 config.js 的 CONFIG.gestures）：
- *   捏合 PINCH  拇指尖-食指尖贴近（捏合度 < 0.28），且中指/无名指/小指至少两根伸直
+ *   捏合 PINCH  拇指尖-食指尖贴近（捏合度 < 0.32），其余三指自然放松 / 半弯 / 伸开都可以
  *   握拳 FIST   四指里至少三根弯曲（手指伸展比 ≤ 1.00），或张开度兜底偏低
  *   张开 OPEN   四指全部伸直、张开度 > 1.65，且拇指没有贴着食指（捏合度 > 0.34）
- * 「捏合 vs 握拳」是以前最容易混的地方：握拳时拇指也常贴着食指，所以现在捏合必须同时满足
- * 「其余三指伸开」，握拳必须「四指弯曲」——两种姿势不会再互相触发。
+ * 「捏合 vs 握拳」：握拳时拇指压在食指侧面，拇指尖-食指尖距离实测约 0.89（掌长倍数），
+ * 而捏合时只有约 0.08，单靠捏合度就足以分开；所以握拳后再捏合（其余三指仍握拢）也能触发。
  * 实测（MediaPipe 真实关键点）：握拳时四指伸展比 0.62~0.81、张开手掌 1.28~1.34、
  * 捏合时食指 0.87~0.93 而其余三指 1.36~1.42，分界很清楚。
  *
@@ -85,7 +85,6 @@ export function classify(lm, cfg = CONFIG.gestures, aspect = 4 / 3, prev = 'NONE
     const curled = fingers.map((r) => r <= curlTh);
     const extendedCount = extended.filter(Boolean).length;
     const curledCount = curled.filter(Boolean).length;
-    const othersExtended = (extended[1] ? 1 : 0) + (extended[2] ? 1 : 0) + (extended[3] ? 1 : 0);
 
     const avgTipDist = TIPS.reduce((s, t) => s + d(t, 0), 0) / TIPS.length;
     const extensionRatio = avgTipDist / handSize;
@@ -95,8 +94,8 @@ export function classify(lm, cfg = CONFIG.gestures, aspect = 4 / 3, prev = 'NONE
     const fistTh = prev === 'FIST' ? cfg.fistStayExtensionRatio : cfg.fistExtensionRatio;
     const openTh = prev === 'OPEN' ? cfg.openStayExtensionRatio : cfg.openExtensionRatio;
 
-    // 1) 捏合：拇指尖与食指尖贴近，其余三指至少两根伸开
-    const pinching = pinchRatio < pinchTh && othersExtended >= (prev === 'PINCH' ? 1 : 2);
+    // 1) 捏合：只看拇指尖与食指尖是否贴近；其余三指握拢（握拳后再捏）也能触发
+    const pinching = pinchRatio < pinchTh;
     // 2) 握拳：至少三指弯曲，或张开度兜底偏低
     const fisting = !pinching && (curledCount >= 3 || extensionRatio < fistTh);
     // 3) 张开：四指全部伸直（食指也伸直 —— 捏合时食指是弯的，这一条把两者彻底分开）、
