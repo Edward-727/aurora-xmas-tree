@@ -121,11 +121,18 @@ export function classify(lm, cfg = CONFIG.gestures, aspect = 4 / 3, prev = 'NONE
 
 export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDebug, onGesture }) {
     let handLandmarker = null;
+    let vision = null;
+    let delegateUsed = null;     // 当前模型使用的推理后端：GPU | CPU
+    let rebuilding = false;      // 正在从 GPU 降级重建 CPU 模型
     let stream = null;
     let running = false;
     let rafId = 0;
     let lastVideoTime = -1;
+    let lastDetectAt = 0;
     let consecutiveErrors = 0;
+    let startToken = 0;          // 取消令牌：加载途中被 stop() 时中止启动
+    // 手机端降低识别频率（约 30fps），避免每帧推理把渲染拖卡
+    const DETECT_MIN_MS = window.matchMedia?.('(pointer: coarse)').matches ? 33 : 0;
 
     // ---- 判定状态 ----
     let pinchArmed = true;       // 捏合锁：触发一次后需松开（捏合度 > pinchRelease）才重新上膛
@@ -145,35 +152,69 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         focusExitCount = 0;
     }
 
-    async function ensureModel() {
-        if (handLandmarker) return;
-        onStatus('正在加载手势模型…');
-        const vision = await FilesetResolver.forVisionTasks(WASM_PATH);
-        const options = (delegate) => ({
-            baseOptions: { modelAssetPath: MODEL_PATH, delegate },
+    async function createModel(delegate) {
+        const options = {
+            baseOptions: delegate
+                ? { modelAssetPath: MODEL_PATH, delegate }
+                : { modelAssetPath: MODEL_PATH },
             runningMode: 'VIDEO',
             numHands: 1,
-        });
-        try {
-            handLandmarker = await HandLandmarker.createFromOptions(vision, options('GPU'));
-        } catch (err) {
-            console.warn('[gesture] GPU 推理不可用，改用 CPU', err);
-            handLandmarker = await HandLandmarker.createFromOptions(vision, options('CPU'));
+        };
+        handLandmarker = await HandLandmarker.createFromOptions(vision, options);
+        delegateUsed = delegate || 'CPU';
+    }
+
+    /**
+     * 加载 wasm 与手部模型（约 25MB）。
+     * 先试 GPU 推理，失败自动退回 CPU（iOS Safari / 低端机 WebGL 受限时常见）。
+     */
+    async function ensureModel() {
+        if (handLandmarker) return;
+        if (!vision) vision = await FilesetResolver.forVisionTasks(WASM_PATH);
+        let lastErr = null;
+        for (const delegate of ['GPU', 'CPU']) {
+            try {
+                await createModel(delegate);
+                return;
+            } catch (err) {
+                lastErr = err;
+                console.warn(`[gesture] ${delegate} 推理不可用，尝试下一方案`, err);
+            }
         }
+        throw lastErr || new Error('model');
+    }
+
+    function releaseStream() {
+        if (stream) {
+            stream.getTracks().forEach((t) => t.stop());
+            stream = null;
+        }
+        video.srcObject = null;
     }
 
     /**
      * 开启摄像头与识别循环。
      * 返回 { ok: true } 或 { ok: false, reason }，reason 用于界面给出可操作的提示：
-     *   'unsupported' | 'embedded' | 'denied' | 'notfound' | 'busy' | 'model' | 'unknown' | 'insecure'
+     *   'unsupported' | 'embedded' | 'inapp' | 'denied' | 'notfound' | 'busy' | 'model' | 'unknown' | 'insecure'
+     *
+     * 顺序很关键：getUserMedia 必须在用户点击的同步调用栈里立刻发起。
+     * iOS Safari 要求摄像头授权由用户手势触发，如果先 await 模型加载（25MB，手机要好几秒）
+     * 再调 getUserMedia，用户手势已过期，会直接抛 NotAllowedError —— 表现就是「手机上打不开手势」。
+     * 所以这里同步发起 getUserMedia，同时并行加载模型，摄像头权限框和预览会立刻出现。
      */
     async function start() {
         if (running) return { ok: true };
+        const token = ++startToken;
         const embedded = window.self !== window.top;
         // 手机通过局域网 http://192.168.x.x 访问时不是安全上下文，浏览器直接禁用摄像头
         if (!window.isSecureContext) {
             onStatus('http 地址下浏览器禁用摄像头 · 鼠标/触屏仍可操作');
             return { ok: false, reason: 'insecure' };
+        }
+        // 微信 / QQ / 微博等内置浏览器不开放摄像头（尤其 iOS 微信），引导去系统浏览器
+        if (/MicroMessenger|QQ\/|Weibo|DingTalk|AlipayClient/i.test(navigator.userAgent || '')) {
+            onStatus('内置浏览器不支持摄像头 · 请用系统浏览器打开');
+            return { ok: false, reason: 'inapp' };
         }
         if (!navigator.mediaDevices?.getUserMedia) {
             // 内嵌 iframe 未授予 camera 权限策略时，Chrome 会直接拿掉 mediaDevices
@@ -181,34 +222,25 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             return { ok: false, reason: embedded ? 'embedded' : 'unsupported' };
         }
 
-        // 浏览器已明确拦截摄像头时不必先等模型加载，直接给出原因
-        try {
-            const perm = await navigator.permissions.query({ name: 'camera' });
-            if (perm.state === 'denied') {
-                onStatus('摄像头权限被拦截 · 鼠标仍可操作');
-                return { ok: false, reason: embedded ? 'embedded' : 'denied' };
-            }
-        } catch (e) { /* Safari 等不支持查询 camera 权限，继续走 getUserMedia */ }
+        // ① 同步发起 getUserMedia（不 await 任何东西，保证还在点击手势的调用栈里）
+        onStatus('正在请求摄像头权限…');
+        const streamPromise = navigator.mediaDevices.getUserMedia({
+            video: {
+                width: { ideal: 640 },
+                height: { ideal: 480 },
+                frameRate: { ideal: 30 },
+                facingMode: { ideal: 'user' },
+            },
+            audio: false,
+        });
+        // ② 并行加载模型；失败结果先捕获，等摄像头结果出来后再统一处理，避免未处理 rejection
+        const modelPromise = ensureModel().then(() => null, (err) => err || new Error('model'));
 
+        // ③ 先等摄像头：失败时给出具体原因
         try {
-            await ensureModel();
+            stream = await streamPromise;
         } catch (err) {
-            console.warn('[gesture] 模型加载失败', err);
-            onStatus('手势模型加载失败 · 鼠标仍可操作');
-            return { ok: false, reason: 'model' };
-        }
-
-        try {
-            stream = await navigator.mediaDevices.getUserMedia({
-                video: {
-                    width: { ideal: 640 },
-                    height: { ideal: 480 },
-                    frameRate: { ideal: 30 },
-                    facingMode: 'user',
-                },
-                audio: false,
-            });
-        } catch (err) {
+            modelPromise.then(() => {});   // 模型仍会在后台加载完并缓存，下次点击更快
             console.warn('[gesture] 摄像头不可用', err);
             const name = err?.name || '';
             let reason = 'unknown';
@@ -218,13 +250,37 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             onStatus(reason === 'denied' || reason === 'embedded' ? '摄像头未授权 · 鼠标仍可操作' : '摄像头不可用 · 鼠标仍可操作');
             return { ok: false, reason };
         }
-        video.srcObject = stream;
+
+        // ④ 摄像头一到立刻播放预览（iOS 上 video.play 也尽量贴近用户手势）
+        video.setAttribute('playsinline', '');
+        video.setAttribute('webkit-playsinline', '');
         video.muted = true;
         video.playsInline = true;
-        await video.play().catch(() => {});
+        video.srcObject = stream;
+        // play() 一般很快返回；个别浏览器可能长时间挂起，最多等 2 秒就继续，不让启动卡死
+        try { await Promise.race([video.play().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]); } catch (e) { /* ignore */ }
+
+        // ⑤ 再等模型加载（此时摄像头预览已出现，小窗状态会显示加载中）
+        onStatus('正在加载手势模型…');
+        const modelErr = await modelPromise;
+        if (token !== startToken) {          // 加载途中被 stop()
+            releaseStream();
+            return { ok: false, reason: 'cancelled' };
+        }
+        if (modelErr) {
+            console.warn('[gesture] 模型加载失败', modelErr);
+            releaseStream();
+            onStatus('手势模型加载失败 · 检查网络后重试');
+            return { ok: false, reason: 'model' };
+        }
+        if (video.paused) {
+            try { await video.play(); } catch (e) { /* ignore */ }
+        }
+
         running = true;
         resetTracking();
         lastVideoTime = -1;
+        lastDetectAt = 0;
         consecutiveErrors = 0;
         onStatus('摄像头已开启，伸手试试');
         loop();
@@ -232,13 +288,10 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
     }
 
     function stop() {
+        startToken++;
         running = false;
         cancelAnimationFrame(rafId);
-        if (stream) {
-            stream.getTracks().forEach((t) => t.stop());
-            stream = null;
-        }
-        video.srcObject = null;
+        releaseStream();
         STATE.hand.detected = false;
         resetTracking();
         clearOverlay();
@@ -319,20 +372,48 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         }
     }
 
+    /** GPU 推理连续出错时自动降级到 CPU（部分手机 / iOS Safari 上 GPU delegate 创建成功但推理会抛错） */
+    async function degradeToCpu() {
+        if (rebuilding || delegateUsed !== 'GPU') return;
+        rebuilding = true;
+        try {
+            console.warn('[gesture] GPU 推理连续失败，切换为 CPU 模式');
+            handLandmarker?.close?.();
+            handLandmarker = null;
+            delegateUsed = null;
+            await createModel('CPU');
+            consecutiveErrors = 0;
+            lastVideoTime = -1;
+            onStatus('已切换 CPU 识别模式');
+        } catch (err) {
+            console.warn('[gesture] 切换 CPU 失败', err);
+        } finally {
+            rebuilding = false;
+        }
+    }
+
     function loop() {
         if (!running) return;
         // rAF 排在最前：detectForVideo 抛错时循环也不会断
         rafId = requestAnimationFrame(loop);
 
-        if (!handLandmarker || !video || video.readyState < 2) return;
-        if (video.currentTime === lastVideoTime) return;
+        if (!handLandmarker || rebuilding || !video || video.readyState < 2) return;
+        const now = performance.now();
+        if (now - lastDetectAt < DETECT_MIN_MS) return;   // 手机端限制识别频率，避免拖卡渲染
+        const sameFrame = video.currentTime === lastVideoTime;
+        // 正常按新帧去重；部分手机浏览器直播流 currentTime 偶发不更新，每 120ms 兜底检测一次
+        if (sameFrame && now - lastDetectAt < 120) return;
         lastVideoTime = video.currentTime;
+        lastDetectAt = now;
 
         try {
-            processResult(handLandmarker.detectForVideo(video, performance.now()));
+            processResult(handLandmarker.detectForVideo(video, now));
             consecutiveErrors = 0;
         } catch (err) {
-            if (++consecutiveErrors === ERROR_LIMIT) {
+            consecutiveErrors++;
+            if (consecutiveErrors === Math.ceil(ERROR_LIMIT / 3) && delegateUsed === 'GPU') {
+                degradeToCpu();
+            } else if (consecutiveErrors === ERROR_LIMIT) {
                 console.warn('[gesture] 连续识别失败，降级为鼠标操作', err);
                 onStatus('手势识别异常 · 鼠标仍可操作');
             }

@@ -168,7 +168,8 @@ async function boot() {
         denied: '摄像头未授权 · 点地址栏的摄像头图标选「允许」后点右上角「开启手势」；若仍不行，到 macOS 系统设置 → 隐私与安全性 → 摄像头 勾选浏览器',
         notfound: '没有检测到摄像头 · 鼠标拖拽 / T·S 切换仍可玩',
         busy: '摄像头被其他程序占用 · 关掉占用它的应用后再点「开启手势」',
-        model: '手势模型加载失败 · 刷新页面重试，或直接用鼠标操作',
+        inapp: '微信 / QQ 等内置浏览器不支持摄像头 · 请点右上角「···」选择「在浏览器打开」',
+        model: '手势模型加载失败 · 请检查网络后点右上角「开启手势」重试，或直接用鼠标操作',
         unsupported: '当前浏览器不支持摄像头 · 请换 Chrome / Edge / Safari 打开',
         insecure: '当前是 http 局域网地址，浏览器只允许 HTTPS 页面使用摄像头 · 触屏玩画面没问题，要用手势请用 HTTPS 链接打开',
         unknown: '手势暂不可用 · 鼠标和键盘仍可操作',
@@ -181,7 +182,7 @@ async function boot() {
         gestureBusy = true;
         ui.showWebcam(true);
         ui.setGestureBtn('loading');
-        ui.setStatus('正在加载手势模型…');
+        ui.setStatus('正在请求摄像头权限…');
         ui.setDebug('');
         let res = { ok: false, reason: 'unknown' };
         try {
@@ -201,7 +202,7 @@ async function boot() {
         const reason = res?.reason || 'unknown';
         const hint = GESTURE_HINTS[reason] || GESTURE_HINTS.unknown;
         // 自动开启失败也要告诉用户为什么（之前静默降级，看起来像「手势没反应」）
-        ui.toast(hint, reason === 'denied' || reason === 'embedded' ? 7000 : 4500);
+        ui.toast(hint, reason === 'denied' || reason === 'embedded' || reason === 'inapp' ? 7000 : 4500);
         console.info(`[aurora] 手势未开启（${reason}）：${hint}`);
         return false;
     }
