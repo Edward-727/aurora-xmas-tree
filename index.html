@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>星落成树 · 极光粒子圣诞树</title>
+    <meta name="description" content="极光雪山下的粒子圣诞树：握拳聚成树，张开散成星河，捏合抓一张照片。Three.js + MediaPipe，纯前端离线可用。">
+    <meta name="theme-color" content="#050912">
+    <meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ffd27a' d='M16 1c1.6 12 2.6 13.4 15 15-12.4 1.6-13.4 3-15 15-1.6-12-2.6-13.4-15-15C13.4 14.4 14.4 13 16 1z'/%3E%3C/svg%3E">
+    <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
+    <link rel="stylesheet" href="css/style.css">
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "./vendor/three/three.module.js",
+            "three/addons/": "./vendor/three/addons/",
+            "@mediapipe/tasks-vision": "./vendor/mediapipe/vision_bundle.mjs"
+        }
+    }
+    </script>
+</head>
+<body>
+
+    <div id="loader">
+        <div class="spinner"></div>
+        <p>正在点亮星光…</p>
+    </div>
+
+    <div id="canvas-container"></div>
+
+    <header id="top-bar" class="ui">
+        <div class="brand">
+            <svg viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
+                <path d="M14 0C15.6 13.2 16.8 14.4 28 16C16.8 17.6 15.6 18.8 14 32C12.4 18.8 11.2 17.6 0 16C11.2 14.4 12.4 13.2 14 0Z"/>
+                <path d="M25 1L26 5L30 6L26 7L25 11L24 7L20 6L24 5Z"/>
+            </svg>
+            <div class="brand-text">
+                <h1>星落成树</h1>
+                <span>AURORA TREE</span>
+            </div>
+        </div>
+
+        <div class="actions">
+            <button id="gesture-btn" class="btn primary" type="button" title="开启摄像头，用手势控制">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5A1.5 1.5 0 0 1 5.5 7h1.9l1.2-1.8h6.8L16.6 7h1.9A1.5 1.5 0 0 1 20 8.5v9A1.5 1.5 0 0 1 18.5 19h-13A1.5 1.5 0 0 1 4 17.5Z"/><circle cx="12" cy="13" r="3.4"/></svg>
+                <span id="gesture-btn-label">开启手势</span>
+            </button>
+            <label class="btn" title="上传照片挂到树上，也可以把图片直接拖进页面">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/></svg>
+                上传照片
+                <input id="file-input" type="file" accept="image/*" multiple hidden>
+            </label>
+            <button id="theme-btn" class="btn" type="button" title="切换配色（C）">
+                <i class="theme-dot" id="theme-dot"></i>
+                <span id="theme-btn-label">配色 · 冰蓝</span>
+            </button>
+            <button id="cycle-btn" class="btn cycle-btn on" type="button" title="配色自动轮换中：点击暂停（P）">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <g class="ic-pause"><path d="M8.5 5.5v13M15.5 5.5v13"/></g>
+                    <g class="ic-play"><path d="M8.5 5.5 18 12l-9.5 6.5z"/></g>
+                </svg>
+                <span id="cycle-btn-label">自动</span>
+            </button>
+            <button id="save-btn" class="btn" type="button" title="把当前画面保存成高清图片">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>
+                保存图片
+            </button>
+            <button id="help-btn" class="btn" type="button" title="玩法说明">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 0 1 4.9.7c0 1.6-2.4 2.1-2.4 3.6"/><circle cx="12" cy="17" r=".6" fill="currentColor"/></svg>
+                玩法
+            </button>
+        </div>
+    </header>
+
+    <div id="hint-bar" class="ui">
+        <span class="chip">✊ 握拳 · 聚成树</span>
+        <span class="chip">🖐 张开 · 散成星河</span>
+        <span class="chip">🤏 捏合 · 抓照片</span>
+        <i class="sep"></i>
+        <span class="keys">拖拽旋转 · 滚轮缩放 · <kbd>T</kbd>/<kbd>S</kbd> 切换 · <kbd>C</kbd> 换配色 · <kbd>P</kbd> 暂停轮换 · <kbd>H</kbd> 隐藏界面</span>
+    </div>
+
+    <div id="focus-caption" class="ui" hidden>🤏 再捏合换一张 · 五指张开或按 Esc 收回</div>
+
+    <aside id="webcam-panel" hidden>
+        <div class="cam-view">
+            <video id="webcam" autoplay playsinline muted></video>
+            <canvas id="hand-overlay" width="240" height="180"></canvas>
+            <div id="cam-badge" class="cam-badge" data-g="NONE"><span id="cam-badge-icon">·</span><span id="cam-badge-text">等待手势</span></div>
+        </div>
+        <div class="cam-meta">
+            <span id="cam-status">初始化…</span>
+            <button id="cam-close" type="button" title="关闭摄像头">×</button>
+        </div>
+        <div id="cam-debug"></div>
+    </aside>
+
+    <div id="onboarding" hidden>
+        <div class="onboarding-card">
+            <h2>用手势点亮这棵树</h2>
+            <p class="onboarding-sub">对着摄像头伸手，隔空控制极光下的粒子圣诞树</p>
+            <ul class="gesture-list">
+                <li>
+                    <span class="g-emoji">✊</span>
+                    <strong>握拳</strong>
+                    <span>四指同时弯曲握紧，散落的星河粒子聚合成完整的圣诞树</span>
+                </li>
+                <li>
+                    <span class="g-emoji">🖐️</span>
+                    <strong>张开手掌</strong>
+                    <span>五指全部伸直张开，圣诞树炸裂成旋转的星河；左右移动手掌转动视角</span>
+                </li>
+                <li>
+                    <span class="g-emoji">🤏</span>
+                    <strong>捏合手指</strong>
+                    <span>拇指和食指指尖相碰、其余三指自然伸开，随机抓一张拍立得照片放大到眼前；再捏合换一张</span>
+                </li>
+            </ul>
+            <p class="onboarding-note">
+                没有摄像头也能玩：拖拽旋转、滚轮缩放、点击照片，
+                <kbd>T</kbd> 聚成树 / <kbd>S</kbd> 散开 / <kbd>C</kbd> 换配色 / <kbd>P</kbd> 暂停自动轮换 / <kbd>H</kbd> 隐藏界面。
+                手势识别全部在本机浏览器内完成，不会上传任何画面。
+            </p>
+            <div class="onboarding-actions">
+                <button class="btn primary" id="onboarding-start" type="button">开启摄像头 · 开始体验</button>
+                <button class="btn" id="onboarding-skip" type="button">先用鼠标逛逛</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="flash" aria-hidden="true"></div>
+
+    <div id="curtain">
+        <div class="curtain-inner">
+            <svg class="curtain-star" viewBox="0 0 32 32" aria-hidden="true">
+                <path d="M16 0.8C17.7 12.6 19.4 14.3 31.2 16C19.4 17.7 17.7 19.4 16 31.2C14.3 19.4 12.6 17.7 0.8 16C12.6 14.3 14.3 12.6 16 0.8Z"/>
+                <path d="M25.4 1.2L26.5 5.3L30.6 6.4L26.5 7.5L25.4 11.6L24.3 7.5L20.2 6.4L24.3 5.3Z" opacity=".8"/>
+            </svg>
+            <p class="curtain-kicker">AURORA · CHRISTMAS</p>
+            <h2 class="curtain-title">星落成树</h2>
+            <p class="curtain-sub">把一整条星河，落成一棵会发光的圣诞树</p>
+            <button id="curtain-start" class="curtain-btn" type="button">
+                <span class="curtain-btn-ring"></span>
+                <span class="curtain-btn-text">轻触点亮</span>
+            </button>
+            <p class="curtain-note">点击后开启摄像头，可用手势聚树 · 散星 · 抓照片<br>拒绝授权也能用鼠标和键盘玩</p>
+        </div>
+    </div>
+
+    <div id="toast-wrap"></div>
+
+    <noscript>请启用 JavaScript 后打开本页面。</noscript>
+    <script type="module" src="js/main.js"></script>
+</body>
+</html>
