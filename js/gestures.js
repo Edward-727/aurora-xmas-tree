@@ -1,9 +1,9 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { CONFIG, STATE } from './config.js';
 
 /**
  * MediaPipe 手势识别。
- * 模型与 wasm 全部在本地 vendor/mediapipe/ 下，不访问外网，离线可用。
+ * 模型与 wasm 优先用本地 vendor/mediapipe/（离线可用）；手机网络拉不动时自动回退到
+ * jsDelivr / GitHub Raw 的同仓库文件，并把下载结果存进 Cache Storage，下次直接秒开。
  *
  * 三种手势靠几何特征区分，互不重叠（阈值见 config.js 的 CONFIG.gestures）：
  *   捏合 PINCH  拇指尖-食指尖贴近（捏合度 < 0.32），其余三指自然放松 / 半弯 / 伸开都可以
@@ -18,8 +18,28 @@ import { CONFIG, STATE } from './config.js';
  * 边界处不会来回抖；所有识别失败都只影响手势本身，不影响画面。
  */
 
-const WASM_PATH = './vendor/mediapipe/wasm';
-const MODEL_PATH = './vendor/mediapipe/hand_landmarker.task';
+// 模型 / wasm 加载源：本地优先，失败依次回退到 CDN（同仓库文件，内容完全一致）
+const WASM_BASES = [
+    './vendor/mediapipe/wasm',
+    'https://cdn.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/wasm',
+    'https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/wasm',
+    'https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/wasm',
+];
+const MODEL_SOURCES = [
+    './vendor/mediapipe/hand_landmarker.task',
+    'https://cdn.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/hand_landmarker.task',
+    'https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/hand_landmarker.task',
+    'https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/hand_landmarker.task',
+];
+// MediaPipe 的 JS 模块也按需动态加载：本地加载失败不会拖垮整个页面，还能回退 CDN
+const MP_SOURCES = [
+    '@mediapipe/tasks-vision',
+    'https://cdn.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/vision_bundle.mjs',
+    'https://fastly.jsdelivr.net/gh/Edward-727/aurora-xmas-tree@main/vendor/mediapipe/vision_bundle.mjs',
+    'https://raw.githubusercontent.com/Edward-727/aurora-xmas-tree/main/vendor/mediapipe/vision_bundle.mjs',
+];
+const CACHE_NAME = 'aurora-gesture-v1';
+const FETCH_TIMEOUT = 60000;   // 单个文件下载超时（毫秒）
 const ERROR_LIMIT = 30;
 const NONE_RESET_FRAMES = 4;   // 连续 4 帧认不出手势才清空候选（容忍偶尔掉帧）
 
@@ -152,36 +172,224 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         focusExitCount = 0;
     }
 
-    async function createModel(delegate) {
-        const options = {
-            baseOptions: delegate
-                ? { modelAssetPath: MODEL_PATH, delegate }
-                : { modelAssetPath: MODEL_PATH },
-            runningMode: 'VIDEO',
-            numHands: 1,
-        };
-        handLandmarker = await HandLandmarker.createFromOptions(vision, options);
-        delegateUsed = delegate || 'CPU';
+    // ---- 模型 / wasm 加载（自己下载 + 缓存 + 多源回退，失败可诊断、可重试）----
+    let mediaPipe = null;
+    let mediaPipePromise = null;
+    let modelBlobUrl = null;
+    let wasmFileset = null;
+    let modelLoadPromise = null;
+    const debugInfo = { stage: 'idle', error: null, simd: null, delegate: null, source: null };
+
+    /** 动态加载 MediaPipe 模块：本地 → jsDelivr → GitHub Raw，失败可重试 */
+    function loadMediaPipe() {
+        if (mediaPipe) return Promise.resolve(mediaPipe);
+        if (mediaPipePromise) return mediaPipePromise;
+        mediaPipePromise = (async () => {
+            let lastErr = null;
+            for (const src of MP_SOURCES) {
+                try {
+                    const mod = await withTimeout(import(/* @vite-ignore */ src), 15000, '模块加载');
+                    if (mod?.HandLandmarker && mod?.FilesetResolver) {
+                        mediaPipe = mod;
+                        return mod;
+                    }
+                    lastErr = new Error('模块内容不完整');
+                } catch (err) {
+                    lastErr = err;
+                    console.warn(`[gesture] MediaPipe 模块加载失败（${src}），换源重试`, err);
+                }
+            }
+            throw new Error(`识别模块加载失败：${lastErr?.message || '网络错误'}`);
+        })().catch((err) => {
+            mediaPipePromise = null;
+            throw err;
+        });
+        return mediaPipePromise;
+    }
+
+    function withTimeout(promise, ms, label) {
+        let timer = 0;
+        return Promise.race([
+            promise,
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label}超时`)), ms); }),
+        ]).finally(() => clearTimeout(timer));
+    }
+
+    function fmtProgress(p, received, total) {
+        if (total) return `${Math.round(p * 100)}%`;
+        return `${(received / 1048576).toFixed(1)}MB`;
+    }
+
+    async function fetchBinary(url, onProgress) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT);
+        try {
+            const res = await fetch(url, { signal: ctrl.signal, mode: 'cors', credentials: 'omit' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            // gzip 传输时 content-length 是压缩后长度，而流读出来是解压后的，进度改显示已下载 MB
+            const total = res.headers.get('content-encoding') ? 0 : (Number(res.headers.get('content-length')) || 0);
+            if (!res.body || !res.body.getReader) {
+                const buf = await res.arrayBuffer();
+                onProgress?.(1, buf.byteLength, buf.byteLength);
+                return buf;
+            }
+            const reader = res.body.getReader();
+            const chunks = [];
+            let received = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                chunks.push(value);
+                received += value.length;
+                onProgress?.(total ? Math.min(1, received / total) : 0, received, total);
+            }
+            const out = new Uint8Array(received);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.length; }
+            return out.buffer;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function cacheGet(key) {
+        try {
+            if (!self.caches) return null;
+            const cache = await caches.open(CACHE_NAME);
+            const hit = await cache.match(key);
+            return hit ? await hit.arrayBuffer() : null;
+        } catch (e) { return null; }
+    }
+
+    async function cachePut(key, buf, type) {
+        try {
+            if (!self.caches) return;
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(key, new Response(buf.slice(0), { headers: { 'Content-Type': type } }));
+        } catch (e) { /* 缓存不可用不影响使用 */ }
+    }
+
+    /** 下载手部模型（约 7.8MB）→ Blob URL，供 MediaPipe 读取；成功后写入 Cache Storage */
+    async function loadModel(onProgress) {
+        if (modelBlobUrl) return modelBlobUrl;
+        const key = `${location.origin}/__aurora_cache/hand_landmarker.task`;
+        let buf = await cacheGet(key);
+        if (buf) {
+            debugInfo.source = 'cache';
+            onProgress?.('手势模型已缓存', 1);
+        } else {
+            let lastErr = null;
+            for (const src of MODEL_SOURCES) {
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    try {
+                        buf = await fetchBinary(src, (p, r, t) => onProgress?.(`手势模型 ${fmtProgress(p, r, t)}`, p));
+                        debugInfo.source = src.startsWith('./') ? 'local' : src.includes('jsdelivr') ? 'jsdelivr' : 'github-raw';
+                        cachePut(key, buf, 'application/octet-stream');
+                        break;
+                    } catch (err) {
+                        lastErr = err;
+                        console.warn(`[gesture] 模型下载失败（${src}）第 ${attempt + 1} 次`, err);
+                    }
+                }
+                if (buf) break;
+            }
+            if (!buf) throw new Error(`模型下载失败：${lastErr?.message || '网络错误'}`);
+        }
+        modelBlobUrl = URL.createObjectURL(new Blob([buf], { type: 'application/octet-stream' }));
+        return modelBlobUrl;
     }
 
     /**
-     * 加载 wasm 与手部模型（约 25MB）。
-     * 先试 GPU 推理，失败自动退回 CPU（iOS Safari / 低端机 WebGL 受限时常见）。
+     * 下载 wasm loader + wasm 二进制 → 自定义 fileset（Blob URL）。
+     * 自己下载才能显示进度、超时重试、换源、缓存；失败时还会回退到 MediaPipe 默认的路径加载。
      */
-    async function ensureModel() {
-        if (handLandmarker) return;
-        if (!vision) vision = await FilesetResolver.forVisionTasks(WASM_PATH);
-        let lastErr = null;
-        for (const delegate of ['GPU', 'CPU']) {
-            try {
-                await createModel(delegate);
-                return;
-            } catch (err) {
-                lastErr = err;
-                console.warn(`[gesture] ${delegate} 推理不可用，尝试下一方案`, err);
+    async function loadWasm(onProgress) {
+        if (wasmFileset) return wasmFileset;
+        const { FilesetResolver } = await loadMediaPipe();
+        let simd = false;
+        try {
+            if (typeof FilesetResolver.isSimdSupported === 'function') simd = await FilesetResolver.isSimdSupported();
+        } catch (e) { /* 老浏览器检测失败就当不支持 */ }
+        debugInfo.simd = simd;
+        const base = simd ? 'vision_wasm_internal' : 'vision_wasm_nosimd_internal';
+        const keyJs = `${location.origin}/__aurora_cache/${base}.js`;
+        const keyWasm = `${location.origin}/__aurora_cache/${base}.wasm`;
+        let jsBuf = await cacheGet(keyJs);
+        let wasmBuf = await cacheGet(keyWasm);
+        if (jsBuf && wasmBuf) {
+            onProgress?.('识别引擎已缓存', 1);
+        } else {
+            let lastErr = null;
+            for (const dir of WASM_BASES) {
+                try {
+                    if (!jsBuf) jsBuf = await fetchBinary(`${dir}/${base}.js`, (p, r, t) => onProgress?.(`识别引擎 ${fmtProgress(p, r, t)}`, p));
+                    if (!wasmBuf) wasmBuf = await fetchBinary(`${dir}/${base}.wasm`, (p, r, t) => onProgress?.(`识别引擎 ${fmtProgress(p, r, t)}`, p));
+                    cachePut(keyJs, jsBuf, 'text/javascript');
+                    cachePut(keyWasm, wasmBuf, 'application/wasm');
+                    break;
+                } catch (err) {
+                    lastErr = err;
+                    console.warn(`[gesture] wasm 下载失败（${dir}），换源重试`, err);
+                }
             }
+            if (!jsBuf || !wasmBuf) throw new Error(`识别引擎下载失败：${lastErr?.message || '网络错误'}`);
         }
-        throw lastErr || new Error('model');
+        wasmFileset = {
+            wasmLoaderPath: URL.createObjectURL(new Blob([jsBuf], { type: 'text/javascript' })),
+            wasmBinaryPath: URL.createObjectURL(new Blob([wasmBuf], { type: 'application/wasm' })),
+        };
+        return wasmFileset;
+    }
+
+    /**
+     * 加载并初始化识别引擎。
+     * 手机端 CPU 优先（更稳，避免 iOS Safari / 低端机 GPU delegate 卡死或崩），桌面端 GPU 优先；
+     * 每次创建都带超时，失败自动尝试另一种后端。
+     */
+    function ensureModel(onProgress) {
+        if (handLandmarker) return Promise.resolve();
+        if (modelLoadPromise) return modelLoadPromise;
+        modelLoadPromise = (async () => {
+            debugInfo.stage = 'module';
+            debugInfo.error = null;
+            const { HandLandmarker } = await loadMediaPipe();
+            debugInfo.stage = 'wasm';
+            const fileset = await loadWasm(onProgress);
+            debugInfo.stage = 'model';
+            const modelUrl = await loadModel(onProgress);
+            const isMobile = window.matchMedia?.('(pointer: coarse)').matches
+                || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
+            const delegates = isMobile ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+            let lastErr = null;
+            for (const delegate of delegates) {
+                debugInfo.stage = `init-${delegate}`;
+                onProgress?.(`初始化引擎 ${delegate}…`, 1);
+                try {
+                    await withTimeout(
+                        HandLandmarker.createFromOptions(fileset, {
+                            baseOptions: { modelAssetPath: modelUrl, delegate },
+                            runningMode: 'VIDEO',
+                            numHands: 1,
+                        }).then((lm) => { handLandmarker = lm; delegateUsed = delegate; }),
+                        delegate === 'GPU' ? 15000 : 30000,
+                        `${delegate} 初始化`,
+                    );
+                    debugInfo.stage = 'ready';
+                    debugInfo.delegate = delegate;
+                    return;
+                } catch (err) {
+                    lastErr = err;
+                    console.warn(`[gesture] ${delegate} 推理不可用，尝试下一方案`, err);
+                }
+            }
+            throw new Error(`识别引擎初始化失败：${lastErr?.message || '未知错误'}`);
+        })().catch((err) => {
+            debugInfo.stage = 'error';
+            debugInfo.error = err?.message || String(err);
+            modelLoadPromise = null;   // 失败后允许下次点击重试
+            throw err;
+        });
+        return modelLoadPromise;
     }
 
     function releaseStream() {
@@ -233,8 +441,10 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             },
             audio: false,
         });
-        // ② 并行加载模型；失败结果先捕获，等摄像头结果出来后再统一处理，避免未处理 rejection
-        const modelPromise = ensureModel().then(() => null, (err) => err || new Error('model'));
+        // ② 并行加载模型（进度实时写到小窗状态）；失败结果先捕获，等摄像头结果出来后再统一处理
+        const modelPromise = ensureModel((text) => {
+            if (token === startToken) onStatus(text);
+        }).then(() => null, (err) => err || new Error('model'));
 
         // ③ 先等摄像头：失败时给出具体原因
         try {
@@ -260,8 +470,7 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         // play() 一般很快返回；个别浏览器可能长时间挂起，最多等 2 秒就继续，不让启动卡死
         try { await Promise.race([video.play().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]); } catch (e) { /* ignore */ }
 
-        // ⑤ 再等模型加载（此时摄像头预览已出现，小窗状态会显示加载中）
-        onStatus('正在加载手势模型…');
+        // ⑤ 再等模型加载（此时摄像头预览已出现，小窗状态会显示下载/初始化进度）
         const modelErr = await modelPromise;
         if (token !== startToken) {          // 加载途中被 stop()
             releaseStream();
@@ -271,7 +480,7 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             console.warn('[gesture] 模型加载失败', modelErr);
             releaseStream();
             onStatus('手势模型加载失败 · 检查网络后重试');
-            return { ok: false, reason: 'model' };
+            return { ok: false, reason: 'model', detail: String(modelErr.message || modelErr).slice(0, 90) };
         }
         if (video.paused) {
             try { await video.play(); } catch (e) { /* ignore */ }
@@ -381,7 +590,18 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             handLandmarker?.close?.();
             handLandmarker = null;
             delegateUsed = null;
-            await createModel('CPU');
+            const { HandLandmarker } = await loadMediaPipe();
+            const fileset = wasmFileset || await loadWasm();
+            const modelUrl = modelBlobUrl || await loadModel();
+            await withTimeout(
+                HandLandmarker.createFromOptions(fileset, {
+                    baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+                    runningMode: 'VIDEO',
+                    numHands: 1,
+                }).then((lm) => { handLandmarker = lm; delegateUsed = 'CPU'; }),
+                30000,
+                'CPU 初始化',
+            );
             consecutiveErrors = 0;
             lastVideoTime = -1;
             onStatus('已切换 CPU 识别模式');
@@ -521,5 +741,10 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         );
     }
 
-    return { start, stop, isRunning: () => running };
+    return {
+        start,
+        stop,
+        isRunning: () => running,
+        debug: () => ({ ...debugInfo, delegateUsed, running }),
+    };
 }

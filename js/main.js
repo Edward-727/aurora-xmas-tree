@@ -200,9 +200,13 @@ async function boot() {
         ui.setGestureBtn('idle');
         ui.showWebcam(false);
         const reason = res?.reason || 'unknown';
-        const hint = GESTURE_HINTS[reason] || GESTURE_HINTS.unknown;
+        let hint = GESTURE_HINTS[reason] || GESTURE_HINTS.unknown;
+        if (res?.detail && (reason === 'model' || reason === 'unknown')) {
+            hint += `（${String(res.detail).slice(0, 70)}）`;
+        }
         // 自动开启失败也要告诉用户为什么（之前静默降级，看起来像「手势没反应」）
-        ui.toast(hint, reason === 'denied' || reason === 'embedded' || reason === 'inapp' ? 7000 : 4500);
+        const slow = reason === 'denied' || reason === 'embedded' || reason === 'inapp' || reason === 'model';
+        ui.toast(hint, slow ? 8000 : 4500);
         console.info(`[aurora] 手势未开启（${reason}）：${hint}`);
         return false;
     }
@@ -424,6 +428,7 @@ async function boot() {
         themes: THEMES, setTheme, nextTheme, getTheme: () => THEMES[themeIndex],
         setMode, focusRandom, exitFocus, toggleGestures, startGestures, stopGestures,
         start: startExperience,
+        gestureDebug: () => gestures?.debug?.(),
         themeCycle: {
             isOn: () => cycleOn,
             isAvailable: () => cycleAllowed,
