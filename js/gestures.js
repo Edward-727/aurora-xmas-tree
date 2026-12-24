@@ -6,8 +6,8 @@ import { CONFIG, STATE } from './config.js';
  * jsDelivr / GitHub Raw 的同仓库文件，并把下载结果存进 Cache Storage，下次直接秒开。
  *
  * 三种手势靠几何特征区分，互不重叠（阈值见 config.js 的 CONFIG.gestures）：
- *   捏合 PINCH  拇指尖-食指尖贴近（捏合度 < 0.32），其余三指自然放松 / 半弯 / 伸开都可以
- *   握拳 FIST   四指里至少三根弯曲（手指伸展比 ≤ 1.00），或张开度兜底偏低
+ *   捏合 PINCH  拇指尖-食指尖贴近（捏合度 < 0.32）且食指弯成拱形，其余三指伸开 / 半弯 / 握拢都可以
+ *   握拳 FIST   四指里至少三根弯曲（手指伸展比 ≤ 1.00），或张开度兜底偏低（紧攥拳不会被误当捏合）
  *   张开 OPEN   四指全部伸直、张开度 > 1.65，且拇指没有贴着食指（捏合度 > 0.34）
  * 「捏合 vs 握拳」：握拳时拇指压在食指侧面，拇指尖-食指尖距离实测约 0.89（掌长倍数），
  * 而捏合时只有约 0.08，单靠捏合度就足以分开；所以握拳后再捏合（其余三指仍握拢）也能触发。
@@ -126,8 +126,14 @@ export function classify(lm, cfg = CONFIG.gestures, aspect = 4 / 3, prev = 'NONE
     const fistTh = prev === 'FIST' ? cfg.fistStayExtensionRatio : cfg.fistExtensionRatio;
     const openTh = prev === 'OPEN' ? cfg.openStayExtensionRatio : cfg.openExtensionRatio;
 
-    // 1) 捏合：只看拇指尖与食指尖是否贴近；其余三指握拢（握拳后再捏）也能触发
-    const pinching = pinchRatio < pinchTh;
+    // 1) 捏合：拇指尖与食指尖贴近 + 食指弯成拱形。
+    //    握拳时拇指常会压到食指尖上（捏合度 < 0.32），但此时食指尖折向指根/掌心（弦比小、离手腕近），
+    //    用这两个只跟食指自身几何有关的比值把「拇指搭在拳头上」和「真捏合」分开；
+    //    其余三指伸开、半弯、握拢都不影响捏合。
+    const indexChordRatio = d(5, 8) / Math.max(d(5, 6), 1e-6);
+    const indexArch = indexChordRatio > (prev === 'PINCH' ? cfg.pinchIndexChordStay : cfg.pinchIndexChord)
+        && fingers[0] > (prev === 'PINCH' ? cfg.pinchIndexExtStay : cfg.pinchIndexExt);
+    const pinching = pinchRatio < pinchTh && indexArch;
     // 2) 握拳：至少三指弯曲，或张开度兜底偏低
     const fisting = !pinching && (curledCount >= 3 || extensionRatio < fistTh);
     // 3) 张开：四指全部伸直（食指也伸直 —— 捏合时食指是弯的，这一条把两者彻底分开）、
@@ -143,7 +149,7 @@ export function classify(lm, cfg = CONFIG.gestures, aspect = 4 / 3, prev = 'NONE
     else if (opening) gesture = 'OPEN';
 
     return {
-        gesture, handSize, extensionRatio, pinchRatio,
+        gesture, handSize, extensionRatio, pinchRatio, indexArch, indexChordRatio,
         fingers, extendedCount, curledCount,
         // 镜像：预览是 scaleX(-1) 的，用户看着预览往右移，树也该往右转
         x: -(lm[9].x - 0.5) * 2,
@@ -643,9 +649,9 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             ctx.fill();
         }
 
-        // 拇指尖 + 捏合连线：越接近触发越亮越粗
+        // 拇指尖 + 捏合连线：只在食指呈捏合拱形时画粉色连线；握拳时保持金色拇指点，不再误显捏合
         const pr = info ? info.pinchRatio : 9;
-        if (pr < 0.62) {
+        if (pr < 0.62 && (!info || info.indexArch)) {
             const a = Math.max(0, Math.min(1, (0.62 - pr) / 0.34));
             ctx.strokeStyle = `rgba(255, 148, 190, ${0.35 + 0.65 * a})`;
             ctx.lineWidth = 1.5 + 2.5 * a;
@@ -776,8 +782,10 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             }
         }
 
-        // 松开后重新上膛：拇指食指分开超过 pinchRelease，下一次捏合才算「再捏一张」
-        if (info.pinchRatio > g.pinchRelease) pinchArmed = true;
+        // 松开后重新上膛：拇指食指分开超过 pinchRelease，或已稳定进入握拳（不再处于捏合姿态），下一次捏合都算「再捏一张」
+        if (info.pinchRatio > g.pinchRelease || (candidate === 'FIST' && candidateCount >= g.confirmFrames)) {
+            pinchArmed = true;
+        }
 
         const now = performance.now();
         if (candidate !== 'NONE' && candidateCount >= g.confirmFrames) {
