@@ -542,25 +542,115 @@ body.pre-start #focus-caption {
     pointer-events: none !important;
 }
 
+.touch-hint { display: none; }
+
+/* 小窗放大/缩小按钮（默认只在触屏/窄屏显示） */
+#cam-expand {
+    position: absolute;
+    right: 6px;
+    top: 6px;
+    width: 24px; height: 24px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(6, 12, 26, 0.65);
+    color: #e6eefc;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 3;
+}
+#cam-view { cursor: pointer; }
+
 /* ---------- 响应式 ---------- */
 @media (max-width: 860px) {
-    #top-bar { padding: 14px 14px 30px; }
-    .brand-text h1 { font-size: 18px; letter-spacing: 3px; }
-    .brand-text span { font-size: 8px; letter-spacing: 3px; }
-    .actions { gap: 6px; }
-    .btn { padding: 8px 11px; font-size: 12px; }
-    .btn svg { width: 14px; height: 14px; }
-    #hint-bar { font-size: 11.5px; padding: 8px 14px; gap: 8px; }
-    #hint-bar .keys, #hint-bar .sep { display: none; }
-    #webcam-panel { right: 12px; bottom: 66px; width: 180px; }
-    .cam-view { width: 180px; height: 135px; }
-    #cycle-btn { padding: 8px 10px; }
-    #cycle-btn span { display: none; }
-    #focus-caption { font-size: 12px; bottom: 64px; }
-}
-@media (max-width: 560px) {
+    #top-bar {
+        padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 22px;
+        align-items: center;
+        gap: 8px;
+    }
+    .brand { gap: 6px; flex: none; }
+    .brand svg { width: 20px; height: 20px; }
+    .brand-text h1 { font-size: 16px; letter-spacing: 2px; }
     .brand-text span { display: none; }
-    .btn span { display: inline; }
-    .onboarding-card { padding: 24px 18px 20px; }
-    .gesture-list strong { width: 62px; font-size: 13px; }
+    .actions { flex-wrap: nowrap; align-items: center; gap: 6px; }
+    .actions .btn {
+        width: 32px; height: 32px;
+        padding: 0;
+        justify-content: center;
+        gap: 0;
+        border-radius: 50%;
+        flex: none;
+    }
+    .actions .btn svg { width: 15px; height: 15px; }
+    .actions .btn-label,
+    #gesture-btn-label,
+    #theme-btn-label,
+    #cycle-btn-label { display: none; }
+    #theme-btn .theme-dot { width: 11px; height: 11px; }
+    #cycle-btn { padding: 0; }
+
+    #hint-bar {
+        font-size: 11px;
+        padding: 7px 12px;
+        gap: 8px;
+        bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+        max-width: calc(100vw - 20px);
+    }
+    #hint-bar .keys, #hint-bar .sep { display: none; }
+
+    /* 迷你摄像头小窗：不挡树；点一下放大对姿势，再点收回 */
+    #webcam-panel {
+        top: calc(54px + env(safe-area-inset-top, 0px));
+        right: 12px;
+        bottom: auto;
+        width: 104px;
+        border-radius: 12px;
+    }
+    #webcam-panel .cam-view { width: 104px; height: 78px; cursor: pointer; }
+    #webcam-panel.expanded {
+        width: 200px;
+        box-shadow: 0 18px 52px rgba(0, 0, 0, 0.65), 0 0 28px rgba(255, 196, 100, 0.18);
+    }
+    #webcam-panel.expanded .cam-view { width: 200px; height: 150px; }
+    #cam-expand { display: flex; }
+    .cam-badge { left: 4px; top: 4px; padding: 2px 6px; font-size: 10px; gap: 3px; letter-spacing: 0; }
+    .cam-meta { padding: 5px 6px 6px 8px; font-size: 10px; gap: 4px; }
+    #cam-status {
+        flex: 1; min-width: 0;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 10px;
+    }
+    #cam-close { width: 20px; height: 20px; font-size: 13px; }
+    #cam-debug { display: none; }
+
+    #focus-caption {
+        font-size: 11.5px;
+        bottom: calc(54px + env(safe-area-inset-bottom, 0px));
+        max-width: calc(100vw - 28px);
+        text-align: center;
+    }
+    #toast-wrap { top: calc(54px + env(safe-area-inset-top, 0px)); }
+
+    .onboarding-card { padding: 20px 16px 16px; border-radius: 18px; width: min(420px, 94vw); }
+    .onboarding-card h2 { font-size: 19px; letter-spacing: 2px; }
+    .onboarding-sub { font-size: 12px; margin-top: 5px; }
+    .gesture-list { margin: 14px 0 12px; gap: 8px; }
+    .gesture-list li { padding: 9px 11px; gap: 9px; }
+    .g-emoji { font-size: 21px; width: 26px; }
+    .gesture-list strong { width: 56px; font-size: 13px; }
+    .gesture-list li > span:last-child { font-size: 12px; line-height: 1.5; }
+    .onboarding-note { font-size: 11px; line-height: 1.65; margin-bottom: 14px; }
+    .desktop-keys { display: none; }
+    .touch-hint { display: inline; }
+    .onboarding-actions { gap: 8px; }
+    .onboarding-actions .btn { padding: 10px 14px; font-size: 12.5px; }
+}
+@media (max-width: 370px) {
+    .brand-text h1 { font-size: 14px; letter-spacing: 1px; }
+    .brand svg { width: 17px; height: 17px; }
+    .actions { gap: 4px; }
+    .actions .btn { width: 29px; height: 29px; }
 }

@@ -35,6 +35,10 @@ export function createUI(handlers) {
 
     let guideOpen = false;
     let loaderHidden = false;
+    // 窄屏下隐藏了调试参数行，不再频繁写 DOM 触发布局计算
+    const debugMq = window.matchMedia?.('(max-width: 860px)');
+    let debugHidden = !!debugMq?.matches;
+    debugMq?.addEventListener?.('change', (e) => { debugHidden = e.matches; });
 
     function refreshStartLabel() {
         const st = handlers.gestureState ? handlers.gestureState() : 'idle';
@@ -50,6 +54,12 @@ export function createUI(handlers) {
     $('save-btn').addEventListener('click', () => handlers.onSave());
     $('help-btn').addEventListener('click', () => showGuide());
     $('cam-close').addEventListener('click', () => handlers.onGestureToggle());
+    // 小窗画面点一下放大/缩小（方便手机上确认手有没有对准，平时保持迷你尺寸）
+    const camView = document.getElementById('cam-view');
+    camView?.addEventListener('click', (e) => {
+        if (e.target?.closest?.('#cam-close')) return;
+        webcamPanel.classList.toggle('expanded');
+    });
     curtainStart.addEventListener('click', () => { if (handlers.onStart) handlers.onStart(); });
 
     const fileInput = $('file-input');
@@ -124,7 +134,7 @@ export function createUI(handlers) {
         },
 
         setStatus(text) { if (text !== null && text !== undefined) camStatus.textContent = text; },
-        setDebug(text) { if (text !== null && text !== undefined) camDebug.textContent = text; },
+        setDebug(text) { if (!debugHidden && text !== null && text !== undefined && text !== camDebug.textContent) camDebug.textContent = text; },
 
         /** 摄像头小窗里的手势徽章：g = 'FIST' | 'OPEN' | 'PINCH' | 'NONE' */
         setGestureBadge(g) {
@@ -179,6 +189,10 @@ export function createUI(handlers) {
         },
 
         toast(text, ms = 2600) {
+            // 相同内容的提示还在屏幕上时不重复堆叠
+            for (const node of toastWrap.children) {
+                if (node.textContent === text) return;
+            }
             const el = document.createElement('div');
             el.className = 'toast';
             el.textContent = text;

@@ -170,7 +170,9 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
     let consecutiveErrors = 0;
     let startToken = 0;          // 取消令牌：加载途中被 stop() 时中止启动
     // 手机端降低识别频率（约 30fps），避免每帧推理把渲染拖卡
-    const DETECT_MIN_MS = window.matchMedia?.('(pointer: coarse)').matches ? 33 : 0;
+    const COARSE_POINTER = window.matchMedia?.('(pointer: coarse)').matches;
+    const DETECT_MIN_MS = COARSE_POINTER ? 55 : 0;   // 手机最多约 18 次/秒同步推理，给 Three.js 动画让出主线程
+    let detectInterval = DETECT_MIN_MS;              // 按单次推理耗时自适应调整，避免检测拖慢画面帧率
 
     // ---- 判定状态 ----
     let pinchArmed = true;       // 捏合锁：触发一次后需松开（捏合度 > pinchRelease）才重新上膛
@@ -512,15 +514,16 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             onStatus('http 地址下浏览器禁用摄像头 · 鼠标/触屏仍可操作');
             return { ok: false, reason: 'insecure' };
         }
-        // 微信 / QQ / 微博等内置浏览器不开放摄像头（尤其 iOS 微信），引导去系统浏览器
-        if (/MicroMessenger|QQ\/|Weibo|DingTalk|AlipayClient/i.test(navigator.userAgent || '')) {
-            onStatus('内置浏览器不支持摄像头 · 请用系统浏览器打开');
-            return { ok: false, reason: 'inapp' };
-        }
+        // 内置浏览器（微信 iOS 14.3+ / 安卓 XWeb 等）也允许直接尝试开启；只在拿不到 getUserMedia 接口时才提示换浏览器
+        const isInAppBrowser = /MicroMessenger|QQ\/|Weibo|DingTalk|AlipayClient/i.test(navigator.userAgent || '');
         if (!navigator.mediaDevices?.getUserMedia) {
             // 内嵌 iframe 未授予 camera 权限策略时，Chrome 会直接拿掉 mediaDevices
+            if (isInAppBrowser) {
+                onStatus('当前内置浏览器未开放摄像头 · 请用右上角「···」在浏览器打开');
+                return { ok: false, reason: 'inapp', inapp: true };
+            }
             onStatus(embedded ? '内嵌窗口不支持摄像头 · 鼠标仍可操作' : '此浏览器不支持摄像头 · 鼠标仍可操作');
-            return { ok: false, reason: embedded ? 'embedded' : 'unsupported' };
+            return { ok: false, reason: embedded ? 'embedded' : 'unsupported', inapp: isInAppBrowser };
         }
 
         // ① 同步发起 getUserMedia（不 await 任何东西，保证还在点击手势的调用栈里）
@@ -533,6 +536,12 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
                 facingMode: { ideal: 'user' },
             },
             audio: false,
+        }).catch((err) => {
+            // 部分微信 X5 内核对约束挑剔：约束不满足（非权限拒绝）时立刻放宽约束重试一次
+            if (err?.name === 'OverconstrainedError') {
+                return navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+            }
+            throw err;
         });
         // ② 并行加载模型（进度实时写到小窗状态）；失败结果先捕获，等摄像头结果出来后再统一处理
         const modelPromise = ensureModel((text) => {
@@ -550,8 +559,8 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
             if (name === 'NotAllowedError' || name === 'SecurityError') reason = embedded ? 'embedded' : 'denied';
             else if (name === 'NotFoundError' || name === 'OverconstrainedError') reason = 'notfound';
             else if (name === 'NotReadableError' || name === 'AbortError') reason = 'busy';
-            onStatus(reason === 'denied' || reason === 'embedded' ? '摄像头未授权 · 鼠标仍可操作' : '摄像头不可用 · 鼠标仍可操作');
-            return { ok: false, reason };
+            onStatus(reason === 'denied' || reason === 'embedded' ? '摄像头未授权 · 触屏仍可操作' : '摄像头不可用 · 触屏仍可操作');
+            return { ok: false, reason, inapp: isInAppBrowser };
         }
 
         // ④ 摄像头一到立刻播放预览（iOS 上 video.play 也尽量贴近用户手势）
@@ -710,17 +719,33 @@ export function createGestures({ video, overlay, onMode, onPinch, onStatus, onDe
         // rAF 排在最前：detectForVideo 抛错时循环也不会断
         rafId = requestAnimationFrame(loop);
 
-        if (!handLandmarker || rebuilding || !video || video.readyState < 2) return;
+        if (!handLandmarker || rebuilding || !video) return;
         const now = performance.now();
-        if (now - lastDetectAt < DETECT_MIN_MS) return;   // 手机端限制识别频率，避免拖卡渲染
+        // 微信 / 手机浏览器偶发自动暂停视频流：节流尝试恢复播放（不阻塞主循环）
+        if (video.paused && stream && !video.ended) {
+            if (!loop._lastPlayTry || now - loop._lastPlayTry > 1500) {
+                loop._lastPlayTry = now;
+                video.play().catch(() => {});
+            }
+        }
+        if (video.readyState < 2) return;
+        if (now - lastDetectAt < detectInterval) return;   // 手机端自适应限制识别频率，避免拖卡渲染
         const sameFrame = video.currentTime === lastVideoTime;
-        // 正常按新帧去重；部分手机浏览器直播流 currentTime 偶发不更新，每 120ms 兜底检测一次
-        if (sameFrame && now - lastDetectAt < 120) return;
+        // 正常按新帧去重；部分手机浏览器（尤其部分 WebView）直播流 currentTime 偶发不更新，按间隔兜底检测
+        const fallbackMs = Math.max(120, detectInterval);
+        if (sameFrame && now - lastDetectAt < fallbackMs) return;
         lastVideoTime = video.currentTime;
         lastDetectAt = now;
 
         try {
+            const t0 = performance.now();
             processResult(handLandmarker.detectForVideo(video, now));
+            const cost = performance.now() - t0;
+            if (COARSE_POINTER) {
+                // 目标让识别推理最多占用约 32% 主线程时间（其余留给 60fps 动画），间隔平滑收敛在 55~95ms
+                const targetPeriod = Math.min(95, Math.max(DETECT_MIN_MS, cost / 0.32));
+                detectInterval = detectInterval * 0.7 + targetPeriod * 0.3;
+            }
             consecutiveErrors = 0;
         } catch (err) {
             consecutiveErrors++;

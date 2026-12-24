@@ -26,9 +26,9 @@ export const CONFIG = {
      * keep 控制 r4 轮生枝的细分密度（满值约 59 万针叶 + 13 万霜花，这里按档位抽样）。
      */
     quality: {
-        high:   { keep: 0.70, laceKeep: 0.62, fireKeep: 1.0,  ribbon: 1.0,  dust: 1800, snow: 900, pixelRatio: 2 },
-        medium: { keep: 0.42, laceKeep: 0.40, fireKeep: 0.75, ribbon: 0.78, dust: 1200, snow: 600, pixelRatio: 1.5 },
-        low:    { keep: 0.30, laceKeep: 0.28, fireKeep: 0.6,  ribbon: 0.65, dust: 800,  snow: 400, pixelRatio: 1.5 },
+        high:   { keep: 0.70, laceKeep: 0.62, fireKeep: 1.0,  ribbon: 1.0,  dust: 1800, snow: 900, pixelRatio: 2,   msaa: 4 },
+        medium: { keep: 0.42, laceKeep: 0.40, fireKeep: 0.75, ribbon: 0.78, dust: 1200, snow: 600, pixelRatio: 1.5, msaa: 0 },
+        low:    { keep: 0.30, laceKeep: 0.28, fireKeep: 0.6,  ribbon: 0.65, dust: 800,  snow: 400, pixelRatio: 1.25, msaa: 0 },
     },
 
     photos: {

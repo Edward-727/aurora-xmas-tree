@@ -163,16 +163,25 @@ async function boot() {
     let gestureBusy = false;
 
     // 每种失败原因都给出下一步能做什么，而不是静默失败
+    const isTouchDevice = window.matchMedia?.('(pointer: coarse)').matches || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    const isIOSDevice = /iPhone|iPad|iPod/i.test(navigator.userAgent);
     const GESTURE_HINTS = {
-        embedded: '内嵌预览窗口不允许使用摄像头 · 请在 Chrome / Safari 里直接打开本页面（HTTPS 链接）',
-        denied: '摄像头未授权 · 点地址栏的摄像头图标选「允许」后点右上角「开启手势」；若仍不行，到 macOS 系统设置 → 隐私与安全性 → 摄像头 勾选浏览器',
-        notfound: '没有检测到摄像头 · 鼠标拖拽 / T·S 切换仍可玩',
-        busy: '摄像头被其他程序占用 · 关掉占用它的应用后再点「开启手势」',
-        inapp: '微信 / QQ 等内置浏览器不支持摄像头 · 请点右上角「···」选择「在浏览器打开」',
-        model: '手势模型加载失败 · 请检查网络后点右上角「开启手势」重试，或直接用鼠标操作',
-        unsupported: '当前浏览器不支持摄像头 · 请换 Chrome / Edge / Safari 打开',
-        insecure: '当前是 http 局域网地址，浏览器只允许 HTTPS 页面使用摄像头 · 触屏玩画面没问题，要用手势请用 HTTPS 链接打开',
-        unknown: '手势暂不可用 · 鼠标和键盘仍可操作',
+        embedded: '内嵌预览窗口不允许使用摄像头 · 请点右上角「···」选择在系统浏览器（Safari / Chrome）打开本链接',
+        denied: isTouchDevice
+            ? (isIOSDevice
+                ? '摄像头未授权 · 请到 iPhone「设置 → Safari（或所用浏览器）→ 相机」允许访问后重试'
+                : '摄像头未授权 · 请到系统「设置 → 应用 → 浏览器 → 权限」允许相机后重试')
+            : '摄像头未授权 · 点地址栏的摄像头图标选「允许」后点右上角「开启手势」',
+        'wechat-denied': isIOSDevice
+            ? '微信还没拿到相机权限 · 请到 iPhone「设置 → 微信」打开「相机」后点右上角「开启手势」；若仍不行，点右上角「···」→「在 Safari 打开」'
+            : '微信还没拿到相机权限 · 请到手机「设置 → 应用 → 微信 → 权限」允许相机后重试；也可点右上角「···」→「在浏览器打开」',
+        notfound: '没有检测到摄像头 · 触屏拖拽 / 双指缩放仍可玩',
+        busy: '摄像头被其他程序占用 · 关掉占用相机的应用（如系统相机）后再点「开启手势」',
+        inapp: '当前内置浏览器未开放摄像头接口 · 请点右上角「···」选择「在浏览器打开」（Safari / Chrome）',
+        model: '手势模型加载失败 · 请检查网络后点右上角「开启手势」重试，触屏拖拽也能玩',
+        unsupported: '当前浏览器不支持摄像头 · 请点右上角「···」选择在系统浏览器打开',
+        insecure: '当前是 http 地址，浏览器只允许 HTTPS 页面使用摄像头 · 手势请用 HTTPS 链接打开',
+        unknown: '手势暂不可用 · 触屏拖拽 / 点照片仍能玩',
     };
 
     /** 开启手势（幂等）：页面启动后自动调用，引导弹窗与按钮也走这里 */
@@ -199,13 +208,18 @@ async function boot() {
         }
         ui.setGestureBtn('idle');
         ui.showWebcam(false);
-        const reason = res?.reason || 'unknown';
+        let reason = res?.reason || 'unknown';
+        if (reason === 'denied' && res?.inapp) reason = 'wechat-denied';
         let hint = GESTURE_HINTS[reason] || GESTURE_HINTS.unknown;
+        // 微信内其他摄像头异常（占用/找不到）也附带「在浏览器打开」的兜底出口
+        if (res?.inapp && reason !== 'wechat-denied' && !hint.includes('在浏览器打开')) {
+            hint += ' · 或点右上角「···」在浏览器打开';
+        }
         if (res?.detail && (reason === 'model' || reason === 'unknown')) {
             hint += `（${String(res.detail).slice(0, 70)}）`;
         }
         // 自动开启失败也要告诉用户为什么（之前静默降级，看起来像「手势没反应」）
-        const slow = reason === 'denied' || reason === 'embedded' || reason === 'inapp' || reason === 'model';
+        const slow = reason === 'denied' || reason === 'wechat-denied' || reason === 'embedded' || reason === 'inapp' || reason === 'model';
         ui.toast(hint, slow ? 8000 : 4500);
         console.info(`[aurora] 手势未开启（${reason}）：${hint}`);
         return false;
@@ -326,11 +340,27 @@ async function boot() {
         u.uTreeMaskAmt.value = 0.72 * treeAmt;
     }
 
+    // 自适应像素比：手机 GPU 压力大时自动小幅降渲染分辨率（下限 1.0），优先保证动画流畅
+    let perfAcc = 0, perfFrames = 0, perfTimer = 0;
+    let curPixelRatio = stage.pixelRatio || Math.min(window.devicePixelRatio || 1, CONFIG.active?.pixelRatio || 1.5);
+
     let last = performance.now();
     function frame(now) {
         requestAnimationFrame(frame);
-        const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+        const rawMs = now - last;
+        const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000));
         last = now;
+        if (rawMs > 0 && rawMs < 120) {
+            perfAcc += rawMs; perfFrames++; perfTimer += rawMs / 1000;
+            if (perfTimer > 1.6 && perfAcc > 0) {
+                const fps = (perfFrames * 1000) / perfAcc;
+                perfAcc = 0; perfFrames = 0; perfTimer = 0;
+                if (fps < 36 && curPixelRatio > 1.05) {
+                    curPixelRatio = Math.max(1.0, curPixelRatio - 0.2);
+                    stage.setPixelRatio(curPixelRatio);
+                }
+            }
+        }
         STATE.clock += dt;
         if (STATE.started) STATE.time += dt;
         const t = STATE.time;      // 入场时间线：点击「点亮」后才开始走
@@ -365,7 +395,7 @@ async function boot() {
         // 开场镜头轻轻推近
         if (!STATE.userDragging && t < 5.2) {
             const k = 1 - smoothstep(0.0, 4.6, t);
-            stage.camera.position.z = 27.5 + 3.4 * k;
+            stage.camera.position.z = (stage.baseCameraZ || 27.5) + 3.4 * k;
         }
 
         const theme = currentTheme();

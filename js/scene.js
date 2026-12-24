@@ -184,9 +184,9 @@ export function initScene(container) {
         tall: loadBg('tall', 'assets/bg-tall.jpg'),
     };
 
-    // ---- 合成器 ----
+    // ---- 合成器（移动端关闭高带宽的 MSAA 半浮点多重采样，帧率更稳、画面观感基本不变）----
     const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: true });
-    if (renderer.capabilities.isWebGL2) rt.samples = 4;
+    if (renderer.capabilities.isWebGL2) rt.samples = quality.msaa ?? 4;
     const composer = new EffectComposer(renderer, rt);
     composer.setPixelRatio(pixelRatio);
     composer.setSize(W, Hh);
@@ -200,16 +200,58 @@ export function initScene(container) {
     composite.uniforms.uAspect.value = W / Hh;
     composer.addPass(composite);
 
-    function onResize() {
+    // 竖屏手机构图：水平 FOV 窄，居中目标并适当拉远 / 加宽视角，保证树和环绕照片不被左右裁掉
+    function portraitBaseZ(aspect, fovDeg) {
+        const halfTan = Math.tan(THREE.MathUtils.degToRad(fovDeg * 0.5));
+        return THREE.MathUtils.clamp(5.6 / (halfTan * aspect), 25, 44);
+    }
+    let lastPortrait = isPortrait();
+    const stageApi = {
+        renderer, scene, camera, controls, composer, bloom, composite,
+        render, onResize, pixelRatio,
+        baseCameraZ: camera.position.z,
+        setPixelRatio(pr) {
+            renderer.setPixelRatio(pr);
+            composer.setPixelRatio(pr);
+            stageApi.pixelRatio = pr;
+            onResize(false);
+        },
+    };
+
+    function onResize(first = false) {
         const w = container.clientWidth || window.innerWidth;
         const h = container.clientHeight || window.innerHeight;
-        camera.aspect = w / h;
+        const aspect = w / h;
+        const portrait = aspect < 1.05;
+        const fov = portrait ? 46 : cam.fov;
+        const baseZ = portrait ? portraitBaseZ(aspect, fov) : cam.z;
+        const tx = portrait ? 0 : cam.targetX;
+        const oldBaseZ = stageApi.baseCameraZ || cam.z;
+
+        camera.aspect = aspect;
+        camera.fov = fov;
         camera.updateProjectionMatrix();
+
+        // 横竖屏切换时调整镜头中心和距离（按当前轨道偏移等比缩放，保留用户已拖好的角度）
+        if (first || portrait !== lastPortrait) {
+            const offset = camera.position.clone().sub(controls.target);
+            offset.multiplyScalar(baseZ / Math.max(offset.length(), 1e-3));
+            controls.target.set(tx, portrait ? 4.6 : cam.targetY, 0);
+            if (first) {
+                camera.position.set(portrait ? 0 : cam.x, portrait ? 4.8 : cam.y, baseZ);
+            } else {
+                camera.position.copy(controls.target).add(offset);
+            }
+            controls.update();
+        }
+        stageApi.baseCameraZ = baseZ;
+        lastPortrait = portrait;
         renderer.setSize(w, h);
         composer.setSize(w, h);
-        composite.uniforms.uAspect.value = w / h;
+        composite.uniforms.uAspect.value = aspect;
     }
-    window.addEventListener('resize', onResize);
+    onResize(true);
+    window.addEventListener('resize', () => onResize(false));
 
     /** 每帧调用：按横竖屏挑背景图并渲染 */
     function render() {
@@ -226,13 +268,5 @@ export function initScene(container) {
         composer.render();
     }
 
-    return {
-        renderer, scene, camera, controls, composer, bloom, composite,
-        render, onResize, pixelRatio,
-        setPixelRatio(pr) {
-            renderer.setPixelRatio(pr);
-            composer.setPixelRatio(pr);
-            onResize();
-        },
-    };
+    return stageApi;
 }
